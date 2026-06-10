@@ -4,6 +4,7 @@ import Gio from 'gi://Gio';
 import Soup from 'gi://Soup?version=3.0';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
+import Pango from 'gi://Pango';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
@@ -37,41 +38,23 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         });
         this.add_child(this._box);
 
-        // Status label (single word: Thinking, Running, Ready, or empty)
-        this._statusLabel = new St.Label({
+        // Single panel label — everything goes in here, separated by spaces.
+        // Per-segment colors are applied via Pango markup in _renderPanel().
+        this._panelLabel = new St.Label({
             text: '',
             y_align: Clutter.ActorAlign.CENTER,
-            style_class: 'claude-status',
-            style: 'font-size: 11px; margin-right: 8px;',
+            style_class: 'claude-panel-label',
         });
-        this._box.add_child(this._statusLabel);
+        this._box.add_child(this._panelLabel);
 
-        // Session usage display
-        this._sessionLabel = new St.Label({
-            text: 'S: --%',
-            y_align: Clutter.ActorAlign.CENTER,
-            style_class: 'claude-session-usage',
-            style: 'font-size: 11px; margin-right: 8px;',
-        });
-        this._box.add_child(this._sessionLabel);
-
-        // Weekly usage display
-        this._weeklyLabel = new St.Label({
-            text: 'W: --%',
-            y_align: Clutter.ActorAlign.CENTER,
-            style_class: 'claude-weekly-usage',
-            style: 'font-size: 11px; margin-right: 8px;',
-        });
-        this._box.add_child(this._weeklyLabel);
-
-        // Time remaining display
-        this._timeLabel = new St.Label({
-            text: '--:--',
-            y_align: Clutter.ActorAlign.CENTER,
-            style_class: 'claude-time-remaining',
-            style: 'font-size: 11px;',
-        });
-        this._box.add_child(this._timeLabel);
+        // Render state for the unified panel label.
+        this._panelStatus = '';
+        this._panelSessionText = '--%';
+        this._panelSessionSeverity = null;
+        this._panelWeeklyText = '--%';
+        this._panelWeeklySeverity = null;
+        this._panelTimeText = '--:--';
+        this._renderPanel();
 
         // Build popup menu
         this._buildMenu();
@@ -102,6 +85,8 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
         this._lastToolItem = new PopupMenu.PopupMenuItem('Last: --');
         this._lastToolItem.setSensitive(false);
+        this._lastToolItem.label.add_style_class_name('claude-truncate-label');
+        this._lastToolItem.label.clutter_text.set_ellipsize(Pango.EllipsizeMode.END);
         this.menu.addMenuItem(this._lastToolItem);
 
         this._contextSizeItem = new PopupMenu.PopupMenuItem('Context: --');
@@ -254,7 +239,8 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
     _updateSessionDisplay() {
         if (!this._sessionState || !this._sessionState.active_session) {
             // No active session
-            this._statusLabel.set_text('');
+            this._panelStatus = '';
+            this._renderPanel();
             this._sessionStatusItem.label.set_text('Claude Code: Inactive');
             this._sessionDurationItem.label.set_text('Session: --');
             this._lastToolItem.label.set_text('Last: --');
@@ -264,7 +250,8 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
         const activeSession = this._sessionState.sessions[this._sessionState.active_session];
         if (!activeSession) {
-            this._statusLabel.set_text('');
+            this._panelStatus = '';
+            this._renderPanel();
             return;
         }
 
@@ -291,17 +278,20 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
                 statusText = '';
         }
 
-        this._statusLabel.set_text(statusText);
+        this._panelStatus = statusText;
+        this._renderPanel();
 
         // Update menu items
         this._sessionStatusItem.label.set_text(`Claude Code: ${this._capitalizeFirst(status)}`);
 
-        // Show last completed tool from recent_commands
+        // Show last completed tool from recent_commands. Truncate so the
+        // popup width doesn't blow out on long commands.
         const recentCommands = activeSession.recent_commands || [];
         let lastToolText = '--';
         if (recentCommands.length > 0) {
             const lastCmd = recentCommands[0];
-            lastToolText = lastCmd.description || lastCmd.tool;
+            const desc = this._truncate(lastCmd.description || lastCmd.tool, 30);
+            lastToolText = desc;
             if (lastCmd.duration_ms !== undefined) {
                 lastToolText += ` (${this._formatMs(lastCmd.duration_ms)})`;
             }
@@ -334,7 +324,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             this._recentCommandsMenu.menu.addMenuItem(emptyItem);
         } else {
             for (const cmd of recentCommands.slice(0, 5)) {
-                let label = cmd.description || cmd.tool;
+                let label = this._truncate(cmd.description || cmd.tool, 30);
                 if (cmd.duration_ms !== undefined) {
                     label += ` (${this._formatMs(cmd.duration_ms)})`;
                 }
@@ -412,6 +402,42 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
     _capitalizeFirst(str) {
         if (!str) return '';
         return str.charAt(0).toUpperCase() + str.slice(1).replace(/_/g, ' ');
+    }
+
+    _renderPanel() {
+        const parts = [];
+        if (this._panelStatus) {
+            parts.push(GLib.markup_escape_text(this._panelStatus, -1));
+        }
+        parts.push(this._colorize(`S: ${this._panelSessionText}`, this._panelSessionSeverity));
+        parts.push(this._colorize(`W: ${this._panelWeeklyText}`, this._panelWeeklySeverity));
+        parts.push(GLib.markup_escape_text(this._panelTimeText, -1));
+        this._panelLabel.clutter_text.set_markup(parts.join('  '));
+    }
+
+    _colorize(text, severity) {
+        const escaped = GLib.markup_escape_text(text, -1);
+        if (severity === 'danger') {
+            return `<span foreground="#e74c3c">${escaped}</span>`;
+        }
+        if (severity === 'warning') {
+            return `<span foreground="#f5a623">${escaped}</span>`;
+        }
+        return escaped;
+    }
+
+    _severityFor(util) {
+        if (util >= 90) return 'danger';
+        if (util >= 75) return 'warning';
+        return null;
+    }
+
+    _truncate(text, maxLength) {
+        if (!text) return text;
+        if (text.length <= maxLength) return text;
+        // Trim the existing trailing "..." the hook appends before adding our own ellipsis.
+        const trimmed = text.slice(0, maxLength).replace(/\.{2,3}$/, '');
+        return `${trimmed}…`;
     }
 
     _formatDuration(isoDate) {
@@ -539,9 +565,12 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         const orgId = this._settings.get_string('organization-id');
 
         if (!sessionKey || !orgId) {
-            this._sessionLabel.set_text('S: N/A');
-            this._weeklyLabel.set_text('W: N/A');
-            this._timeLabel.set_text('Login');
+            this._panelSessionText = 'N/A';
+            this._panelSessionSeverity = null;
+            this._panelWeeklyText = 'N/A';
+            this._panelWeeklySeverity = null;
+            this._panelTimeText = 'Login';
+            this._renderPanel();
             return;
         }
 
@@ -586,9 +615,12 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
     _setError(errorMsg) {
         this._lastError = errorMsg || 'Unknown error';
-        this._sessionLabel.set_text('S: ERR');
-        this._weeklyLabel.set_text('W: ERR');
-        this._timeLabel.set_text('--:--');
+        this._panelSessionText = 'ERR';
+        this._panelSessionSeverity = 'danger';
+        this._panelWeeklyText = 'ERR';
+        this._panelWeeklySeverity = 'danger';
+        this._panelTimeText = '--:--';
+        this._renderPanel();
         this._lastUpdatedMenuItem.label.set_text(`Error: ${this._lastError}`);
     }
 
@@ -600,35 +632,19 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         const sessionResets = this._usageData.five_hour?.resets_at;
         const weeklyResets = this._usageData.seven_day?.resets_at;
 
-        // Update panel labels
-        this._sessionLabel.set_text(`S: ${Math.round(sessionUtil)}%`);
-        this._weeklyLabel.set_text(`W: ${Math.round(weeklyUtil)}%`);
+        const sessionTime = this._formatTimeRemaining(sessionResets);
 
-        // Color coding based on usage
-        this._sessionLabel.remove_style_class_name('warning');
-        this._sessionLabel.remove_style_class_name('danger');
-        this._weeklyLabel.remove_style_class_name('warning');
-        this._weeklyLabel.remove_style_class_name('danger');
-
-        if (sessionUtil >= 90) {
-            this._sessionLabel.add_style_class_name('danger');
-        } else if (sessionUtil >= 75) {
-            this._sessionLabel.add_style_class_name('warning');
-        }
-
-        if (weeklyUtil >= 90) {
-            this._weeklyLabel.add_style_class_name('danger');
-        } else if (weeklyUtil >= 75) {
-            this._weeklyLabel.add_style_class_name('warning');
-        }
+        // Update unified panel label state
+        this._panelSessionText = `${Math.round(sessionUtil)}%`;
+        this._panelSessionSeverity = this._severityFor(sessionUtil);
+        this._panelWeeklyText = `${Math.round(weeklyUtil)}%`;
+        this._panelWeeklySeverity = this._severityFor(weeklyUtil);
+        this._panelTimeText = sessionTime;
+        this._renderPanel();
 
         // Update progress bars
         this._updateProgressBar(this._sessionProgressBar, sessionUtil);
         this._updateProgressBar(this._weeklyProgressBar, weeklyUtil);
-
-        // Show time until session reset (shorter window = more urgent)
-        const sessionTime = this._formatTimeRemaining(sessionResets);
-        this._timeLabel.set_text(sessionTime);
 
         // Update menu items with reset times (relative and absolute)
         const sessionResetAbsolute = this._formatAbsoluteDateTime(sessionResets);

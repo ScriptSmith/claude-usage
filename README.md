@@ -258,6 +258,16 @@ ls -la ~/.claude/session-state.json
 cat ~/.claude/session-state.json
 ```
 
+## Development
+
+To test changes without logging out, run a nested GNOME Shell session:
+
+```bash
+dbus-run-session gnome-shell --devkit --wayland
+```
+
+This launches a separate Shell with your extension loaded, leaving your main session untouched.
+
 ## License
 
 MIT

@@ -1,29 +1,12 @@
-.claude-usage-box {
-    spacing: 4px;
+.claude-panel-label {
+    font-size: 11px;
+    /* Keep digits the same width as they tick, so the bar doesn't jiggle */
+    font-feature-settings: "tnum" 1;
 }
 
-.claude-usage-box .warning {
-    color: #f5a623;
-}
-
-.claude-usage-box .danger {
-    color: #e74c3c;
-}
-
-.claude-status {
-    min-width: 60px;
-}
-
-.claude-session-usage {
-    min-width: 50px;
-}
-
-.claude-weekly-usage {
-    min-width: 50px;
-}
-
-.claude-time-remaining {
-    min-width: 45px;
+/* Truncate long command labels in the popup so the menu width stays sane */
+.claude-truncate-label {
+    max-width: 360px;
 }
 
 /* Reset time row - compact spacing */
