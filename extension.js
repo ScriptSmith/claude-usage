@@ -48,12 +48,14 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._box.add_child(this._panelLabel);
 
         // Render state for the unified panel label.
-        this._panelStatus = '';
         this._panelSessionText = '--%';
         this._panelSessionSeverity = null;
         this._panelWeeklyText = '--%';
         this._panelWeeklySeverity = null;
+        this._panelScoped = [];
         this._panelTimeText = '--:--';
+        this._scopedLimitKeys = null;
+        this._scopedLimitRows = [];
         this._renderPanel();
 
         // Build popup menu
@@ -161,6 +163,11 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._weeklyProgressItem.add_child(this._weeklyProgressContainer);
         this.menu.addMenuItem(this._weeklyProgressItem);
 
+        // Model-scoped limits (e.g. a per-model weekly cap); rows are built
+        // dynamically from the API response since the set of models varies.
+        this._scopedLimitsSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._scopedLimitsSection);
+
         // Last updated
         this._lastUpdatedMenuItem = new PopupMenu.PopupMenuItem('Last updated: --');
         this._lastUpdatedMenuItem.setSensitive(false);
@@ -239,8 +246,6 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
     _updateSessionDisplay() {
         if (!this._sessionState || !this._sessionState.active_session) {
             // No active session
-            this._panelStatus = '';
-            this._renderPanel();
             this._sessionStatusItem.label.set_text('Claude Code: Inactive');
             this._sessionDurationItem.label.set_text('Session: --');
             this._lastToolItem.label.set_text('Last: --');
@@ -250,36 +255,10 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
         const activeSession = this._sessionState.sessions[this._sessionState.active_session];
         if (!activeSession) {
-            this._panelStatus = '';
-            this._renderPanel();
             return;
         }
 
         const status = activeSession.status || 'idle';
-
-        // Single-word status for the panel
-        let statusText = '';
-
-        switch (status) {
-            case 'thinking':
-                statusText = 'Thinking';
-                break;
-            case 'running_tool':
-                statusText = 'Running';
-                break;
-            case 'active':
-            case 'idle':
-                statusText = 'Ready';
-                break;
-            case 'ended':
-                statusText = '';
-                break;
-            default:
-                statusText = '';
-        }
-
-        this._panelStatus = statusText;
-        this._renderPanel();
 
         // Update menu items
         this._sessionStatusItem.label.set_text(`Claude Code: ${this._capitalizeFirst(status)}`);
@@ -406,11 +385,11 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
     _renderPanel() {
         const parts = [];
-        if (this._panelStatus) {
-            parts.push(GLib.markup_escape_text(this._panelStatus, -1));
-        }
         parts.push(this._colorize(`S: ${this._panelSessionText}`, this._panelSessionSeverity));
         parts.push(this._colorize(`W: ${this._panelWeeklyText}`, this._panelWeeklySeverity));
+        for (const scoped of this._panelScoped ?? []) {
+            parts.push(this._colorize(`${scoped.label}: ${scoped.text}`, scoped.severity));
+        }
         parts.push(GLib.markup_escape_text(this._panelTimeText, -1));
         this._panelLabel.clutter_text.set_markup(parts.join('  '));
     }
@@ -569,6 +548,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             this._panelSessionSeverity = null;
             this._panelWeeklyText = 'N/A';
             this._panelWeeklySeverity = null;
+            this._panelScoped = [];
             this._panelTimeText = 'Login';
             this._renderPanel();
             return;
@@ -619,6 +599,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._panelSessionSeverity = 'danger';
         this._panelWeeklyText = 'ERR';
         this._panelWeeklySeverity = 'danger';
+        this._panelScoped = [];
         this._panelTimeText = '--:--';
         this._renderPanel();
         this._lastUpdatedMenuItem.label.set_text(`Error: ${this._lastError}`);
@@ -633,12 +614,21 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         const weeklyResets = this._usageData.seven_day?.resets_at;
 
         const sessionTime = this._formatTimeRemaining(sessionResets);
+        const scopedLimits = this._getScopedLimits();
 
         // Update unified panel label state
         this._panelSessionText = `${Math.round(sessionUtil)}%`;
         this._panelSessionSeverity = this._severityFor(sessionUtil);
         this._panelWeeklyText = `${Math.round(weeklyUtil)}%`;
         this._panelWeeklySeverity = this._severityFor(weeklyUtil);
+        this._panelScoped = scopedLimits.map(limit => {
+            const util = limit.percent ?? 0;
+            return {
+                label: limit.scope.model.display_name.charAt(0).toUpperCase(),
+                text: `${Math.round(util)}%`,
+                severity: this._severityFor(util),
+            };
+        });
         this._panelTimeText = sessionTime;
         this._renderPanel();
 
@@ -655,6 +645,8 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
         this._weeklyMenuItem.label.set_text(`Weekly: ${Math.round(weeklyUtil)}%`);
         this._weeklyResetMenuItem.label.set_text(`resets in ${this._formatTimeRemaining(weeklyResets)} at ${weeklyResetAbsolute}`);
+
+        this._updateScopedLimitsDisplay(scopedLimits);
 
         // Update last updated timestamp
         if (this._lastUpdated) {
@@ -675,6 +667,63 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             }
             this._lastUpdatedMenuItem.label.set_text(`Last updated: ${updatedText}`);
         }
+    }
+
+    _getScopedLimits() {
+        const limits = this._usageData?.limits;
+        if (!Array.isArray(limits)) return [];
+        return limits.filter(limit => limit?.scope?.model?.display_name);
+    }
+
+    _updateScopedLimitsDisplay(scopedLimits) {
+        // Only rebuild the menu rows when the set of scoped limits changes;
+        // this method runs every second via the countdown loop.
+        const keys = scopedLimits
+            .map(limit => `${limit.kind}:${limit.scope.model.display_name}`)
+            .join('\n');
+        if (keys !== this._scopedLimitKeys) {
+            this._scopedLimitKeys = keys;
+            this._scopedLimitsSection.removeAll();
+            this._scopedLimitRows = [];
+
+            for (const _limit of scopedLimits) {
+                const usageItem = new PopupMenu.PopupMenuItem('');
+                usageItem.setSensitive(false);
+                this._scopedLimitsSection.addMenuItem(usageItem);
+
+                const resetItem = new PopupMenu.PopupMenuItem('');
+                resetItem.setSensitive(false);
+                resetItem.add_style_class_name('claude-reset-item');
+                resetItem.label.add_style_class_name('claude-reset-label');
+                this._scopedLimitsSection.addMenuItem(resetItem);
+
+                const progressItem = new PopupMenu.PopupBaseMenuItem({ reactive: false });
+                progressItem.add_style_class_name('claude-progress-item');
+                const container = new St.BoxLayout({
+                    style_class: 'claude-progress-container',
+                });
+                const bar = new St.Widget({
+                    style_class: 'claude-progress-bar',
+                });
+                container.add_child(bar);
+                progressItem.add_child(container);
+                this._scopedLimitsSection.addMenuItem(progressItem);
+
+                this._scopedLimitRows.push({ usageItem, resetItem, bar });
+            }
+        }
+
+        scopedLimits.forEach((limit, i) => {
+            const row = this._scopedLimitRows[i];
+            const util = limit.percent ?? 0;
+            const name = limit.scope.model.display_name;
+            const groupLabel = limit.group ? ` (${limit.group})` : '';
+            row.usageItem.label.set_text(`${name}${groupLabel}: ${Math.round(util)}%`);
+            row.resetItem.label.set_text(
+                `resets in ${this._formatTimeRemaining(limit.resets_at)} at ${this._formatAbsoluteDateTime(limit.resets_at)}`
+            );
+            this._updateProgressBar(row.bar, util);
+        });
     }
 
     _formatTimeRemaining(isoDate) {

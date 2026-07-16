@@ -7,13 +7,14 @@ A GNOME Shell extension that displays Claude AI usage statistics and Claude Code
 ### API Usage Monitoring
 - **Session usage**: 5-hour rolling window utilization percentage
 - **Weekly usage**: 7-day rolling window utilization percentage
+- **Per-model usage**: separate bars for model-scoped limits reported by the API (e.g. a weekly Fable cap)
 - **Time remaining**: Countdown until usage resets
 - **Color-coded warnings**: Yellow at 75%, red at 90%
 - **Configurable refresh interval**: Set how often to poll the API (1-60 minutes)
 - **Last updated timestamp**: Shows when usage data was last refreshed
 
 ### Claude Code Session Tracking
-- **Live status indicator**: Shows single-word status (Thinking, Running, Ready)
+- **Live status**: Current session status (Thinking, Running, Ready) shown in the dropdown menu
 - **Last tool**: Shows most recent completed tool with duration (e.g., "Reading: file.js (0.8s)")
 - **Session duration**: How long the current session has been active
 - **Recent commands**: History of last 5 tools with execution times
@@ -24,10 +25,10 @@ A GNOME Shell extension that displays Claude AI usage statistics and Claude Code
 
 **Top bar display:**
 ```
-Thinking  S: 45%  W: 23%  4h 32m
-Running   S: 45%  W: 23%  4h 32m
-Ready     S: 45%  W: 23%  4h 32m
+S: 45%  W: 23%  F: 42%  4h 32m
 ```
+
+Model-scoped segments (like `F: 42%` for a Fable weekly limit) only appear when the API reports them.
 
 **Dropdown menu:**
 - Claude Code: Thinking
@@ -41,6 +42,7 @@ Ready     S: 45%  W: 23%  4h 32m
 - API Usage
 - Session: 45% (resets in 4h 32m)
 - Weekly: 23% (resets in 5d 12h)
+- Fable (weekly): 42% (resets in 5d 12h)
 - Last updated: 2 minutes ago
 
 ## Requirements
