@@ -13,7 +13,8 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import { Extension, gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const DEFAULT_UPDATE_INTERVAL = 10; // 10 minutes (stored as minutes in settings)
-const COUNTDOWN_INTERVAL = 1; // 1 second
+const TICK_INTERVAL = 60; // seconds; every countdown shown has minute granularity
+const LOAD_DEBOUNCE_MS = 300; // coalesce bursts of session-state writes
 const SESSION_STATE_PATH = GLib.build_filenamev([GLib.get_home_dir(), '.claude', 'session-state.json']);
 const DEBUG = false; // Set to true to log API responses
 
@@ -29,6 +30,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._updateTimeoutId = null;
         this._countdownTimeoutId = null;
         this._fileMonitor = null;
+        this._loadDebounceId = null;
         this._lastUpdated = null;
         this._lastError = null;
 
@@ -60,6 +62,15 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
         // Build popup menu
         this._buildMenu();
+
+        // Menu contents refresh lazily on open; timers and file events only
+        // touch the always-visible panel label while the menu is closed.
+        this.menu.connect('open-state-changed', (_menu, open) => {
+            if (open) {
+                this._updateDisplay();
+                this._updateSessionDisplay();
+            }
+        });
 
         // HTTP session
         this._session = new Soup.Session();
@@ -207,12 +218,25 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             this._fileMonitor.connect('changed', (monitor, file, otherFile, eventType) => {
                 if (eventType === Gio.FileMonitorEvent.CHANGED ||
                     eventType === Gio.FileMonitorEvent.CREATED) {
-                    this._loadSessionState();
+                    this._queueLoadSessionState();
                 }
             });
         } catch (e) {
             console.error('Claude Usage: Failed to setup session state monitor', e);
         }
+    }
+
+    // The hook script rewrites session-state.json on every tool event, which
+    // can be several times per second during agentic runs; coalesce the reloads.
+    _queueLoadSessionState() {
+        if (this._loadDebounceId) {
+            return;
+        }
+        this._loadDebounceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LOAD_DEBOUNCE_MS, () => {
+            this._loadDebounceId = null;
+            this._loadSessionState();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _loadSessionState() {
@@ -244,6 +268,15 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
     }
 
     _updateSessionDisplay() {
+        this._updateSessionLabels();
+        // The submenus are destroyed and rebuilt on refresh, so only do that
+        // while the menu is visible; opening it triggers this refresh.
+        if (this.menu.isOpen) {
+            this._updateSessionMenus();
+        }
+    }
+
+    _updateSessionLabels() {
         if (!this._sessionState || !this._sessionState.active_session) {
             // No active session
             this._sessionStatusItem.label.set_text('Claude Code: Inactive');
@@ -293,6 +326,11 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         } else {
             this._contextSizeItem.label.set_text('Context: --');
         }
+    }
+
+    _updateSessionMenus() {
+        const activeSession = this._sessionState?.sessions?.[this._sessionState?.active_session];
+        const recentCommands = activeSession?.recent_commands || [];
 
         // Update recent commands
         this._recentCommandsMenu.menu.removeAll();
@@ -513,10 +551,12 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             }
         );
 
-        // Update countdown and session display every second
+        // Refresh time-derived labels once a minute; every countdown shown has
+        // minute granularity, and menu contents only rebuild while the menu is
+        // open (see the open-state-changed handler).
         this._countdownTimeoutId = GLib.timeout_add_seconds(
             GLib.PRIORITY_DEFAULT,
-            COUNTDOWN_INTERVAL,
+            TICK_INTERVAL,
             () => {
                 this._updateDisplay();
                 this._updateSessionDisplay();
@@ -611,9 +651,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         const sessionUtil = this._usageData.five_hour?.utilization ?? 0;
         const weeklyUtil = this._usageData.seven_day?.utilization ?? 0;
         const sessionResets = this._usageData.five_hour?.resets_at;
-        const weeklyResets = this._usageData.seven_day?.resets_at;
 
-        const sessionTime = this._formatTimeRemaining(sessionResets);
         const scopedLimits = this._getScopedLimits();
 
         // Update unified panel label state
@@ -629,8 +667,24 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
                 severity: this._severityFor(util),
             };
         });
-        this._panelTimeText = sessionTime;
+        this._panelTimeText = this._formatTimeRemaining(sessionResets);
         this._renderPanel();
+
+        // Menu items are only visible while the menu is open; opening it
+        // triggers this refresh (see the open-state-changed handler).
+        if (this.menu.isOpen) {
+            this._updateUsageMenuItems();
+        }
+    }
+
+    _updateUsageMenuItems() {
+        const sessionUtil = this._usageData.five_hour?.utilization ?? 0;
+        const weeklyUtil = this._usageData.seven_day?.utilization ?? 0;
+        const sessionResets = this._usageData.five_hour?.resets_at;
+        const weeklyResets = this._usageData.seven_day?.resets_at;
+
+        const sessionTime = this._formatTimeRemaining(sessionResets);
+        const scopedLimits = this._getScopedLimits();
 
         // Update progress bars
         this._updateProgressBar(this._sessionProgressBar, sessionUtil);
@@ -677,7 +731,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
 
     _updateScopedLimitsDisplay(scopedLimits) {
         // Only rebuild the menu rows when the set of scoped limits changes;
-        // this method runs every second via the countdown loop.
+        // this method can run repeatedly while the menu is open.
         const keys = scopedLimits
             .map(limit => `${limit.kind}:${limit.scope.model.display_name}`)
             .join('\n');
@@ -761,6 +815,10 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         if (this._fileMonitor) {
             this._fileMonitor.cancel();
             this._fileMonitor = null;
+        }
+        if (this._loadDebounceId) {
+            GLib.source_remove(this._loadDebounceId);
+            this._loadDebounceId = null;
         }
         super.destroy();
     }
