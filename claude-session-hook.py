@@ -11,7 +11,7 @@ Install by adding to ~/.claude/settings.json (see README).
 import json
 import sys
 import os
-import fcntl
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,13 +33,23 @@ def read_state():
     }
 
 def write_state(state):
-    """Write state to file with exclusive lock."""
+    """Write state atomically; opening the real file 'w' truncates it before
+    the lock is taken, so watchers read zero bytes mid-write."""
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(STATE_FILE, 'w') as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        json.dump(state, f, indent=2, default=str)
-        f.flush()
-        os.fsync(f.fileno())
+    fd, tmp = tempfile.mkstemp(dir=STATE_FILE.parent,
+                               prefix='.session-state.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(state, f, indent=2, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def get_session(state, session_id):
     """Get or create session entry."""

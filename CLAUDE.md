@@ -57,7 +57,7 @@ glib-compile-schemas ~/.local/share/gnome-shell/extensions/claude-usage@local/sc
 - Receives hook events via stdin as JSON
 - Maintains session state across multiple concurrent sessions
 - Supports events: SessionStart, SessionEnd, UserPromptSubmit, PreToolUse, PostToolUse, Stop, SubagentStop
-- Uses file locking (`fcntl.LOCK_EX`) for atomic state file writes
+- Writes the state file atomically (temp file in the same dir + `os.replace`); opening the target with `'w'` truncates it before any lock is taken, so watchers read zero bytes mid-write
 - Estimates context size by parsing transcript files (JSONL format)
 - **Context pollution rule**: UserPromptSubmit and SessionStart must produce no stdout (output goes to model context); other events can output `{"suppressOutput": true}`
 

@@ -30,6 +30,7 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._updateTimeoutId = null;
         this._countdownTimeoutId = null;
         this._fileMonitor = null;
+        this._sessionLoadTimeoutId = null;
         this._lastUpdated = null;
         this._extraUsageItems = [];
         this._lastError = null;
@@ -220,13 +221,29 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             this._fileMonitor = file.monitor_file(Gio.FileMonitorFlags.NONE, null);
             this._fileMonitor.connect('changed', (monitor, file, otherFile, eventType) => {
                 if (eventType === Gio.FileMonitorEvent.CHANGED ||
-                    eventType === Gio.FileMonitorEvent.CREATED) {
-                    this._loadSessionState();
+                    eventType === Gio.FileMonitorEvent.CREATED ||
+                    eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT ||
+                    eventType === Gio.FileMonitorEvent.RENAMED ||
+                    eventType === Gio.FileMonitorEvent.MOVED_IN) {
+                    this._queueSessionStateLoad();
                 }
             });
         } catch (e) {
             console.error('Claude Usage: Failed to setup session state monitor', e);
         }
+    }
+
+    // One write arrives as a burst of events; coalesce them into a single read.
+    _queueSessionStateLoad() {
+        if (this._sessionLoadTimeoutId) {
+            return;
+        }
+
+        this._sessionLoadTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+            this._sessionLoadTimeoutId = null;
+            this._loadSessionState();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _loadSessionState() {
@@ -242,7 +259,12 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             const [success, contents] = file.load_contents(null);
             if (success) {
                 const decoder = new TextDecoder('utf-8');
-                this._sessionState = JSON.parse(decoder.decode(contents));
+                const text = decoder.decode(contents).trim();
+                if (!text) {
+                    return;
+                }
+
+                this._sessionState = JSON.parse(text);
                 this._updateSessionDisplay();
 
                 // Fetch usage data when a session becomes active
@@ -251,6 +273,12 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
                 }
             }
         } catch (e) {
+            // A half-written file parses as garbage; keep the last good state
+            // and wait for the event that follows the completed write.
+            if (e instanceof SyntaxError) {
+                return;
+            }
+
             console.error('Claude Usage: Failed to load session state', e);
             this._sessionState = null;
             this._updateSessionDisplay();
@@ -831,6 +859,10 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         if (this._countdownTimeoutId) {
             GLib.source_remove(this._countdownTimeoutId);
             this._countdownTimeoutId = null;
+        }
+        if (this._sessionLoadTimeoutId) {
+            GLib.source_remove(this._sessionLoadTimeoutId);
+            this._sessionLoadTimeoutId = null;
         }
         if (this._fileMonitor) {
             this._fileMonitor.cancel();
